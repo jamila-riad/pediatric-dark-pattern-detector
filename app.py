@@ -1073,9 +1073,9 @@ def saved_assessments():
         scan = matches[selected]
         st.caption(f"Scanner version: {scan['scanner_version']} · Stored assessment; graphical reconstruction not retained.")
         parent_report(database.load_result(db, scan))
-    except Exception:
-        st.warning("Saved assessments are currently unavailable. You can still scan an app below.")
-
+    except Exception as exc:
+    print("MongoDB diagnostic:", type(exc).__name__, flush=True)
+    st.warning("Saved assessments are currently unavailable. You can still scan an app below.")
 
 def publish_assessment(results):
     import database
