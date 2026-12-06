@@ -673,7 +673,7 @@ def show_preview(finding):
     st.markdown(f'<div class="parent-note" style="background:#f0f5fa;border-left:4px solid #4683b3"><b style="color:#174d78">📱 Screen or component where it was found</b><p style="margin:8px 0 4px;font-size:17px;font-weight:600">{esc(screen)}</p><p style="margin:0;font-size:13px">This name comes from the app’s saved layout file, not necessarily the screen title you see in the app.</p></div>', unsafe_allow_html=True)
     st.caption(f"Layout file: {source}")
     if not p:
-        st.caption('Reconstruction unavailable: XML could not be parsed reliably.')
+        st.caption('Reconstruction unavailable: preview was not retained or XML could not be parsed reliably.')
         return
     svg,note=layout_svg(p)
     if svg: st.image(svg)
@@ -1052,6 +1052,62 @@ Upload your ZIP below and click **Scan application**. You will see a simple expl
 🔒 **Privacy:** Only upload files you have permission to share. The checker runs online, so do not upload private or confidential files.""")
 
 
+def database_connection():
+    import database
+    return database.connect(st.secrets["MONGODB_URI"])
+
+
+def saved_assessments():
+    import database
+    st.subheader("🔍 Search previously scanned apps")
+    st.caption("Research assessments of specific Android versions, not a guarantee of safety. Search by app name or package ID.")
+    query = st.text_input("App name or package ID", key="saved_query")
+    if not query.strip(): return
+    try:
+        db = database_connection()
+        matches = database.search(db, query)
+        if not matches:
+            st.info("No saved assessment found. You can scan the app below.")
+            return
+        selected = st.selectbox("Available assessments (newest first)", range(len(matches)), format_func=lambda i: f"{matches[i]['name']} · {matches[i]['package']} · version {matches[i]['version']} · {matches[i]['scanned_at']:%Y-%m-%d} · {matches[i]['rating']}")
+        scan = matches[selected]
+        st.caption(f"Scanner version: {scan['scanner_version']} · Stored assessment; graphical reconstruction not retained.")
+        parent_report(database.load_result(db, scan))
+    except Exception:
+        st.warning("Saved assessments are currently unavailable. You can still scan an app below.")
+
+
+def publish_assessment(results):
+    import database
+    import hmac
+    with st.expander("🔒 Research administrator — publish assessment"):
+        try:
+            expected = str(st.secrets["RESEARCH_ADMIN_PASSWORD"])
+        except Exception:
+            st.caption("Publishing has not been configured.")
+            return
+        password = st.text_input("Research administrator password", type="password", key="publish_password")
+        if not expected or not hmac.compare_digest(password.encode(), expected.encode()): return
+        idx = st.selectbox("Select scanned application", range(len(results)), format_func=lambda i: results[i]['app'], key="publish_idx")
+        with st.form("publish_form"):
+            title = st.text_input("Verified application name", value=results[idx]['app'])
+            package = st.text_input("Verified Android package ID")
+            version = st.text_input("Verified APK version or version code")
+            approved = st.checkbox("I verified the app identity and have permission to publish this derived assessment.")
+            submit = st.form_submit_button("Save assessment to database")
+        if submit:
+            if not approved:
+                st.warning("Confirm identity and publication permission first.")
+                return
+            try:
+                database.save_result(database_connection(), results[idx], package, version, title)
+                st.success("Assessment saved.")
+            except ValueError:
+                st.error("Check the package ID, app name and version.")
+            except Exception:
+                st.error("Database write failed. The scan remains available for CSV export.")
+
+
 def main():
     st.markdown(APP_CSS, unsafe_allow_html=True)
     st.markdown('<div class="hero"><h1>Children’s App Safety Audit</h1><p>Static Android XML screening · research prototype</p></div>', unsafe_allow_html=True)
@@ -1063,6 +1119,8 @@ def main():
         st.session_state.pop(result_key, None)
     if parent:
         st.write("Check one Android app for potential design features that may pressure your child.")
+        saved_assessments()
+        st.divider()
         parent_guide()
     else:
         st.write("Upload decoded XML archives with separate folders for each application. Preserve layout and values resources; raw APKs are not supported.")
@@ -1083,7 +1141,9 @@ def main():
             for msg in messages: st.warning(msg)
         if results:
             if parent: parent_report(results[0])
-            else: display_results(results)
+            else:
+                display_results(results)
+                publish_assessment(results)
         else: st.error("No eligible scan result.")
 
 if __name__ == "__main__":
