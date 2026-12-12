@@ -596,10 +596,15 @@ def component_preview(path, finding, strings, dimens):
         target = nodes[finding['node_index']]
         parents = {c:p for p in nodes for c in p}
         parent = parents.get(target, root)
+        siblings = list(parent)
+        if target in siblings:
+            index = siblings.index(target)
+            start = max(0, index - 12)
+            siblings = siblings[start:start + 25]
         def describe(n, depth=0):
             a = {k:resolve(v, strings, dimens) for k,v in local_attrs(n.attrib).items()}
             return {'tag':short_tag(n.tag), 'a':a, 'target':n is target,
-                    'children':[describe(c,depth+1) for c in list(n)[:40]] if depth<5 else []}
+                    'children':[describe(c,depth+1) for c in (siblings if depth == 0 and n is not target else list(n)[:12])] if depth<2 else []}
         return describe(parent)
     except Exception:
         return None
@@ -626,7 +631,12 @@ def layout_svg(p):
         bg=color(a.get('background'), '#f4f6f8' if children else '#e1e5ea')
         if tag=='ImageButton': bg=color(a.get('background'),'#ffffff')
         rect(x,y,w,h,bg)
-        txt=a.get('text','')
+        txt=next((a[k] for k in TEXT_ATTRS if a.get(k) and not a[k].startswith(('@', '?'))), '')
+        if tag in ('CheckBox', 'Switch', 'RadioButton') and a.get('checked') in ('true', 'false'):
+            if not txt:
+                txt = 'On' if a['checked'] == 'true' else 'Off'
+            elif a['checked'] == 'true':
+                txt = '✓ ' + txt
         if not txt and tag=='ImageButton' and n['target']:
             txt='×'; notes.append('Close glyph is illustrative; no image source is declared in this node.')
         if txt:
@@ -666,18 +676,17 @@ def layout_svg(p):
 
 
 def show_preview(finding):
-    p=finding.get('preview')
-    st.markdown('<div style="font-weight:700;color:#175a86;background:#eaf3fb;padding:10px 14px;border-radius:8px">📍 Where it appears — estimated layout</div>', unsafe_allow_html=True)
-    screen = friendly_name(finding.get("screen", "")).capitalize() or "Unnamed layout"
-    source = finding.get("location", "").split(" › ", 1)[0]
-    st.markdown(f'<div class="parent-note" style="background:#f0f5fa;border-left:4px solid #4683b3"><b style="color:#174d78">📱 Screen or component where it was found</b><p style="margin:8px 0 4px;font-size:17px;font-weight:600">{esc(screen)}</p><p style="margin:0;font-size:13px">This name comes from the app’s saved layout file, not necessarily the screen title you see in the app.</p></div>', unsafe_allow_html=True)
-    st.caption(f"Layout file: {source}")
-    if not p:
-        st.caption('Reconstruction unavailable: preview was not retained or XML could not be parsed reliably.')
+    preview = finding.get("preview")
+    if not preview:
+        st.caption("Layout preview unavailable for this match.")
         return
-    svg,note=layout_svg(p)
-    if svg: st.image(svg)
-    st.caption(note)
+    svg, _ = layout_svg(preview)
+    if svg:
+        st.image(svg)
+        st.caption("Estimated layout from XML. The red outline marks the matched element.")
+    else:
+        st.caption("The matched element could not be positioned in the estimated layout.")
+
 
 def scan_app(app, app_dir):
     strings, dimens = load_resources(app_dir)
@@ -979,6 +988,23 @@ def display_results(results):
                        mime="text/csv", type="primary", use_container_width=True)
 
 
+def parent_examples(findings):
+    """Merge repeated evidence from alternate copies of the same layout."""
+    examples = {}
+    for finding in findings:
+        path = finding.get("location", "").split(" › ", 1)[0]
+        screen = re.sub(r"(^|/)layout(?:-[^/]+)?(?=/)", r"\1layout", path.casefold())
+        extra = finding.get("extra") or {}
+        evidence = " ".join(str(extra.get("snippet") or finding.get("details", "")).casefold().split())
+        element = finding.get("eid") or finding.get("location", "").partition(" › ")[2]
+        key = (screen, finding.get("tag"), element, evidence,
+               tuple(sorted((extra.get("dims") or {}).items())))
+        old = examples.get(key)
+        if old is None or (finding.get("preview") and not old.get("preview")):
+            examples[key] = finding
+    return sorted(examples.values(), key=lambda finding: not bool(finding.get("preview")))
+
+
 def parent_report(result):
     label, accent, soft = RATING_STYLE[result["rating"]]
     groups = defaultdict(list)
@@ -989,29 +1015,31 @@ def parent_report(result):
       <h2 style="margin:0;font-size:23px">{esc(result['app'].removesuffix('_layout'))}</h2>
       <span style="background:{soft};color:{accent};border:1px solid {accent};border-radius:20px;padding:7px 14px;font-weight:700">{label}</span></div>
       <p style="margin:12px 0 0">{esc(verdict_text(result))}</p>
-      <p style="margin:8px 0 0;color:#536579;font-size:14px">{len(groups)} potential pattern types · {len(result['findings'])} matching elements</p></div>''', unsafe_allow_html=True)
+      <p style="margin:8px 0 0;color:#536579;font-size:14px">{len(groups)} potential pattern types · {sum(len(parent_examples(items)) for items in groups.values())} distinct examples</p></div>''', unsafe_allow_html=True)
     st.markdown('''<div class="parent-note" style="background:#fff8e1;border-left:5px solid #e9a323"><b>💡 What are dark patterns?</b> Design features that may pressure children to spend money, share information, watch ads or stay longer than intended.</div>
     <div class="parent-card"><b>📖 How to understand your result</b><ul style="margin:8px 0 0;padding-left:22px"><li><b style="color:#b91c1c">UNSAFE:</b> at least one high-severity indicator or three distinct pattern types.</li><li><b style="color:#986000">MILD RISK:</b> one or two pattern types, none high severity.</li><li><b style="color:#166534">SAFE:</b> no predefined indicators found in the checked XML; not a guarantee of safety.</li></ul></div>''', unsafe_allow_html=True)
     if groups:
         st.subheader("🔎 What we found")
     for code in sorted(groups, key=lambda c: (SEV_RANK[RULES[c]["severity"]], c)):
         rule, items = RULES[code], groups[code]
-        with st.expander(f"{rule['name']} · {len(items)} match(es)", expanded=True):
-            severity_color, severity_bg = {"High": ("#a21b27", "#fee5e5"), "Medium": ("#875500", "#fff3d4"), "Low": ("#285d73", "#e3f2fd")}.get(rule["severity"], ("#48566a", "#f0f2f5"))
-            st.markdown(f'<span style="display:inline-block;background:{severity_bg};color:{severity_color};border-radius:20px;padding:5px 12px;font-weight:700;font-size:13px">{esc(rule["severity"])} severity</span>', unsafe_allow_html=True)
-            explanation = PARENT_INFO[code]
-            if code == "DP-04":
-                explanation = "A very small close button may make it harder for a child to dismiss unwanted content or avoid accidental taps."
-            st.markdown(f'<div class="parent-note" style="background:#eaf3fb;border-left:4px solid #4683b3"><b style="color:#174d78;font-size:16px">👪 What this means for your child</b><p style="margin:8px 0 0">{esc(explanation)}</p></div>', unsafe_allow_html=True)
-            for f in items:
-                _, found = friendly_finding(f)
-                st.markdown(f'<div class="parent-note" style="background:#fff8e7;border:1px solid #f0dfb4;border-left:4px solid #d99b29"><b style="color:#875500;font-size:16px">🔎 What we found</b><p style="margin:8px 0 0">{found}</p></div>', unsafe_allow_html=True)
-                with st.container(border=True):
-                    show_preview(f)
-                if f.get("sdk_component_hint"):
-                    st.markdown('<div class="parent-note" style="background:#f0f2f5;font-size:14px;color:#48566a">ℹ️ This button may belong to a reusable advertising or app component. We cannot confirm whether your child actually sees it or how large its touch area is.</div>', unsafe_allow_html=True)
-                if f is not items[-1]:
-                    st.divider()
+        examples = parent_examples(items)
+        count = len(examples)
+        with st.expander(f"{rule['name']} · {rule['severity']} severity · {count} {'example' if count == 1 else 'examples'}"):
+            st.write(PARENT_INFO[code])
+            index = 0
+            if count > 1:
+                index = st.selectbox(
+                    "Example", range(count), key=f"parent_example_{code}",
+                    format_func=lambda i: f"{i + 1}. {friendly_name(examples[i].get('screen', '')).capitalize() or 'Unnamed layout'}",
+                )
+            finding = examples[index]
+            screen = friendly_name(finding.get("screen", "")).capitalize() or "Unnamed layout"
+            st.text(f"Layout: {screen}")
+            _, evidence = friendly_finding(finding)
+            st.markdown(evidence, unsafe_allow_html=True)
+            show_preview(finding)
+            if finding.get("sdk_component_hint"):
+                st.caption("This element may come from a reusable app or advertising component.")
     st.markdown('''<div class="parent-note" style="background:#e3f2fd;border-left:5px solid #3684b8"><b style="color:#175a86">💡 What you can do</b><ul style="margin:8px 0 0;padding-left:22px"><li>Require a password or fingerprint for purchases.</li><li>Review advertising and privacy settings and check subscriptions regularly.</li><li>Try the app with your child and discuss prompts that pressure them to click, pay or keep playing.</li></ul></div>''', unsafe_allow_html=True)
     stats = result["stats"]
     if any(stats.get(k) for k in ("fallback", "binary", "unreadable")):
@@ -1071,7 +1099,7 @@ def saved_assessments():
             return
         selected = st.selectbox("Available assessments (newest first)", range(len(matches)), format_func=lambda i: f"{matches[i]['name']} · {matches[i]['package']} · version {matches[i]['version']} · {matches[i]['scanned_at']:%Y-%m-%d} · {matches[i]['rating']}")
         scan = matches[selected]
-        st.caption(f"Scanner version: {scan['scanner_version']} · Stored assessment; graphical reconstruction not retained.")
+        st.caption(f"Scanner version: {scan['scanner_version']} · Saved assessment")
         parent_report(database.load_result(db, scan))
     except Exception:
         st.warning("Saved assessments are currently unavailable. You can still scan an app below.")
