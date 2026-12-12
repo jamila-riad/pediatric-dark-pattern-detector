@@ -1059,120 +1059,22 @@ def database_connection():
 
 def saved_assessments():
     import database
-    st.subheader("🔍 Find your child's app")
-    st.caption("Browse approved assessments or search by app name or package ID. Ratings apply to the scanned version only.")
-    with st.form("search_apps"):
-        query = st.text_input("App name or package ID", max_chars=100)
-        go = st.form_submit_button("Search", type="primary")
-    if go and query.strip():
-        st.session_state["active_search"] = query.strip()
-        st.session_state["count_search"] = True
+    st.subheader("🔍 Search previously scanned apps")
+    st.caption("Research assessments of specific Android versions, not a guarantee of safety. Search by app name or package ID.")
+    query = st.text_input("App name or package ID", key="saved_query")
+    if not query.strip(): return
     try:
         db = database_connection()
-        st.metric("Applications with approved assessments", len(db.scans.distinct("package", {"published":True})))
-        recent = st.session_state.get("recent_apps", [])
-        def choose(package):
-            st.session_state["active_search"] = package
-            st.session_state["count_search"] = False
-        if recent:
-            st.markdown("#### 🕒 Your recent searches")
-            for i, (package, name) in enumerate(recent):
-                st.button(name, key=f"recent_{i}", on_click=choose, args=(package,))
-            if st.button("Clear recent searches"):
-                st.session_state.pop("recent_apps", None)
-                st.rerun()
-        active = st.session_state.get("active_search", "")
-        if active:
-            matches = database.search(db, active)
-            if not matches:
-                st.info("No saved assessment found. You can scan the app below.")
-                st.session_state["count_search"] = False
-            else:
-                selected = st.selectbox("Available assessments (newest first)", [m['_id'] for m in matches], format_func=lambda sid: next(f"{m['name']} · version {m['version']} · {m['rating']} · {m['scanned_at']:%Y-%m-%d}" for m in matches if m['_id']==sid))
-                scan = next(m for m in matches if m['_id']==selected)
-                if st.session_state.pop("count_search", False):
-                    database.record_search(db, scan['package'])
-                    st.session_state['recent_apps'] = [(scan['package'],scan['name'])]+[x for x in recent if x[0]!=scan['package']][:5]
-                st.caption(f"Package: {scan['package']} · Scanner: {scan['scanner_version']} · Approved assessment; graphical reconstruction not retained.")
-                parent_report(database.load_result(db, scan))
-            if st.button("Close search results"):
-                st.session_state.pop("active_search",None)
-                st.rerun()
-        for heading, popular in [("🔥 Most searched apps",True),("🆕 Recently assessed apps",False)]:
-            st.markdown("#### "+heading)
-            rows=database.browse(db,popular=popular,limit=6)
-            if not rows: st.caption("No entries yet. This section updates as parents search and assessments are approved.")
-            cols=st.columns(3)
-            for i, scan in enumerate(rows):
-                with cols[i%3]:
-                    with st.container(border=True):
-                        st.text(scan['name'])
-                        st.caption(scan['category']+" · "+scan['rating'])
-                        st.button("View assessment",key=f"browse_{popular}_{i}",on_click=choose,args=(scan['package'],))
-        with st.expander("📂 Browse by category or rating"):
-            cat=st.selectbox("Category",["All"]+list(CATEGORY_TERMS)+["General / Unassigned"])
-            rating=st.selectbox("Rating",["All"]+list(RATING_STYLE))
-            for i,scan in enumerate(database.browse(db,category=None if cat=="All" else cat,rating=None if rating=="All" else rating)):
-                st.button(f"{scan['name']} · {scan['rating']}",key=f"filter_{i}",on_click=choose,args=(scan['package'],))
-        st.caption("Recent searches stay in this session. Only aggregate counts of matched apps are stored.")
-    except Exception as exc:
-        print("MongoDB diagnostic:",type(exc).__name__,flush=True)
+        matches = database.search(db, query)
+        if not matches:
+            st.info("No saved assessment found. You can scan the app below.")
+            return
+        selected = st.selectbox("Available assessments (newest first)", range(len(matches)), format_func=lambda i: f"{matches[i]['name']} · {matches[i]['package']} · version {matches[i]['version']} · {matches[i]['scanned_at']:%Y-%m-%d} · {matches[i]['rating']}")
+        scan = matches[selected]
+        st.caption(f"Scanner version: {scan['scanner_version']} · Stored assessment; graphical reconstruction not retained.")
+        parent_report(database.load_result(db, scan))
+    except Exception:
         st.warning("Saved assessments are currently unavailable. You can still scan an app below.")
-
-
-def contribute(result):
-    import database
-    st.subheader("🤝 Help other parents")
-    st.write("Send this assessment for researcher approval. It will not be public until approved.")
-    with st.form("parent_contribution"):
-        title=st.text_input("Application name",value=result['app'],max_chars=150)
-        package=st.text_input("Android package ID (if known)",max_chars=200)
-        version=st.text_input("App version (if known)",max_chars=100)
-        consent=st.checkbox("I have permission to share these derived findings and agree to submit them for review and possible public display.")
-        send=st.form_submit_button("Submit for approval")
-    if send:
-        if not consent: st.warning("Please confirm permission first."); return
-        try:
-            created=database.submit_pending(database_connection(),result,title,package,version)
-            st.success("Submitted for researcher approval." if created else "This assessment has already been submitted.")
-        except ValueError: st.error("Check the application details or assessment size.")
-        except Exception as exc:
-            print("Submission diagnostic:",type(exc).__name__,flush=True)
-            st.error("Submission unavailable. Your scan results are still available above.")
-
-
-def submission_management():
-    import database, hmac
-    st.subheader("🔔 Community submissions")
-    try: expected=str(st.secrets['RESEARCH_ADMIN_PASSWORD'])
-    except Exception: st.caption("Administrator access is not configured."); return
-    password=st.text_input("Administrator password for submissions",type="password",key="review_password")
-    if not expected or not hmac.compare_digest(password.encode(),expected.encode()): return
-    try:
-        db=database_connection()
-        st.metric("Pending approval",db.submissions.count_documents({'status':'pending'}))
-        st.caption("Review up to 30 oldest submissions. Verify app identity, version, evidence and publication permission before approving. Parent-supplied details are unverified.")
-        for sub in database.pending(db):
-            sid=sub['_id']
-            with st.expander(f"{sub['name']} · {sub['result']['rating']}"):
-                st.caption(f"Submitted {sub['submitted_at']:%Y-%m-%d %H:%M} UTC · {sub['scanner_version']}")
-                parent_report(sub['result'])
-                with st.form('review_'+sid):
-                    title=st.text_input("Verified name",value=sub['name'])
-                    package=st.text_input("Verified package ID",value=sub['package'])
-                    version=st.text_input("Verified version",value=sub['version'])
-                    confirm=st.checkbox("I verified identity, version, evidence and permission to publish.")
-                    a,b=st.columns(2)
-                    approve=a.form_submit_button("Approve and publish")
-                    reject=b.form_submit_button("Reject")
-                if approve or reject:
-                    if approve and not confirm: st.warning("Verification is required."); continue
-                    database.review(db,sub,approve,title,package,version)
-                    st.rerun()
-    except ValueError: st.error("Check verified details or refresh the review queue.")
-    except Exception as exc:
-        print("Review diagnostic:",type(exc).__name__,flush=True)
-        st.error("Review unavailable. Check the database connection.")
 
 
 def publish_assessment(results):
@@ -1206,6 +1108,89 @@ def publish_assessment(results):
                 st.error("Database write failed. The scan remains available for CSV export.")
 
 
+def publish_batch(results):
+    import database
+    import hmac
+
+    with st.expander("Publish selected assessments to Parent Search"):
+        try:
+            expected = str(st.secrets["RESEARCH_ADMIN_PASSWORD"])
+        except Exception:
+            st.caption("Publishing has not been configured.")
+            return
+        password = st.text_input("Research administrator password", type="password", key="batch_password")
+        if not expected or not hmac.compare_digest(password.encode(), expected.encode()):
+            return
+
+        manifest = st.file_uploader("Dataset manifest CSV or pilot CSV", type=["csv"], key="publish_manifest")
+        if manifest is None:
+            st.caption("Upload the dataset manifest to match app names, package IDs and APK versions.")
+            return
+        try:
+            rows = list(csv.DictReader(io.StringIO(manifest.getvalue().decode("utf-8-sig"))))
+            identities = {}
+            ambiguous = set()
+            for row in rows:
+                package = (row.get("pkg_name") or row.get("PackageName") or "").strip()
+                version = (row.get("vercode") or row.get("Version") or "").strip()
+                title = (row.get("app_title") or row.get("AppTitle") or package).strip()
+                sha256 = (row.get("sha256") or row.get("SHA256") or "").strip().lower()
+                if not package or not version or not title or not re.fullmatch(r"[0-9a-f]{64}", sha256):
+                    continue
+                keys = {sha256, (row.get("Folder") or "").strip().casefold()}
+                # Match folders generated by the earlier pilot renaming block.
+                original_title = row.get("app_title") or row.get("AppTitle") or ""
+                pilot_title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", original_title).strip(" .")
+                pilot_title = (pilot_title or "App")[:45].strip()
+                pilot_id = package if re.fullmatch(r"[a-zA-Z0-9_.-]{1,65}", package) else sha256[:10]
+                keys.add(f"{pilot_title} [{pilot_id}]".casefold())
+                identity = (package, version, title, sha256)
+                for key in keys - {""}:
+                    if key in identities and identities[key] != identity:
+                        ambiguous.add(key)
+                    identities[key] = identity
+        except (UnicodeError, csv.Error):
+            st.error("Could not read the manifest CSV.")
+            return
+
+        matched = {}
+        for idx, result in enumerate(results):
+            key = result["app"].casefold()
+            if key in identities and key not in ambiguous:
+                matched[idx] = identities[key]
+        st.caption(f"{len(matched)} of {len(results)} scanned apps matched a package and APK version.")
+        if not matched:
+            return
+        with st.form("publish_batch_form"):
+            selected = st.multiselect(
+                "Apps to publish", list(matched),
+                format_func=lambda i: f"{matched[i][2]} · {matched[i][0]} · version {matched[i][1]}",
+            )
+            approved = st.checkbox("I verified the selected app identities and have permission to publish these assessments.")
+            submit = st.form_submit_button("Publish selected assessments")
+        if not submit:
+            return
+        if not selected or not approved:
+            st.warning("Select at least one app and confirm publication.")
+            return
+        try:
+            db = database_connection()
+        except Exception:
+            st.error("Database connection failed. You can retry publishing without rescanning.")
+            return
+        failures = []
+        for idx in selected:
+            package, version, title, sha256 = matched[idx]
+            try:
+                database.save_result(db, results[idx], package, version, title, sha256=sha256)
+            except Exception:
+                failures.append(f"{title} ({package})")
+        if len(failures) < len(selected):
+            st.success(f"{len(selected) - len(failures)} of {len(selected)} selected assessments are available in Parent Search.")
+        if failures:
+            st.error("Could not publish: " + ", ".join(failures) + ". You can retry without rescanning.")
+
+
 def main():
     st.markdown(APP_CSS, unsafe_allow_html=True)
     st.markdown('<div class="hero"><h1>Children’s App Safety Audit</h1><p>Static Android XML screening · research prototype</p></div>', unsafe_allow_html=True)
@@ -1221,8 +1206,6 @@ def main():
         st.divider()
         parent_guide()
     else:
-        submission_management()
-        st.divider()
         st.write("Upload decoded XML archives with separate folders for each application. Preserve layout and values resources; raw APKs are not supported.")
     uploads = st.file_uploader("Upload decoded XML ZIP" if parent else "Upload decoded XML ZIPs", type=["zip"], accept_multiple_files=not parent, key=upload_key, on_change=clear_result)
     if st.button("Scan application" if parent else "Scan dataset", disabled=not uploads, type="primary"):
@@ -1240,12 +1223,11 @@ def main():
         elif messages and not results:
             for msg in messages: st.warning(msg)
         if results:
-            if parent:
-                parent_report(results[0])
-                contribute(results[0])
+            if parent: parent_report(results[0])
             else:
                 display_results(results)
                 publish_assessment(results)
+                publish_batch(results)
         else: st.error("No eligible scan result.")
 
 if __name__ == "__main__":
