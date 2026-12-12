@@ -1108,9 +1108,31 @@ def publish_assessment(results):
                 st.error("Database write failed. The scan remains available for CSV export.")
 
 
+def batch_publish_error(exc):
+    """Give the researcher an actionable error without exposing connection details."""
+    code = getattr(exc, "code", None)
+    kind = type(exc).__name__
+    if code in (13, 18, 8000):
+        return f"MongoDB rejected the credentials or write permissions (code {code})."
+    if code == 11000:
+        return "MongoDB rejected a duplicate key (code 11000). Check the collection indexes."
+    if code == 121:
+        return "A MongoDB collection rejected the record under its validation rules (code 121)."
+    if kind in {"NetworkTimeout", "AutoReconnect", "ServerSelectionTimeoutError"}:
+        return f"The database connection was interrupted ({kind})."
+    if isinstance(exc, ValueError) and str(exc) in {
+        "Provide a valid package ID, version and app name.",
+        "No scan-ready XML.",
+        "Invalid APK SHA-256.",
+    }:
+        return str(exc)
+    return f"Unexpected publish error ({kind}" + (f", code {code}" if isinstance(code, int) else "") + ")."
+
+
 def publish_batch(results):
     import database
     import hmac
+    from inspect import signature
 
     with st.expander("Publish selected assessments to Parent Search"):
         try:
@@ -1173,22 +1195,31 @@ def publish_batch(results):
         if not selected or not approved:
             st.warning("Select at least one app and confirm publication.")
             return
+        if "sha256" not in signature(database.save_result).parameters:
+            st.error("Streamlit is using an older database.py. Install both files from the update in the same project folder, then fully restart Streamlit.")
+            return
         try:
             db = database_connection()
-        except Exception:
-            st.error("Database connection failed. You can retry publishing without rescanning.")
+        except Exception as exc:
+            st.error("Could not connect to MongoDB. " + batch_publish_error(exc))
             return
-        failures = []
+        failures = defaultdict(list)
         for idx in selected:
             package, version, title, sha256 = matched[idx]
             try:
                 database.save_result(db, results[idx], package, version, title, sha256=sha256)
-            except Exception:
-                failures.append(f"{title} ({package})")
-        if len(failures) < len(selected):
-            st.success(f"{len(selected) - len(failures)} of {len(selected)} selected assessments are available in Parent Search.")
-        if failures:
-            st.error("Could not publish: " + ", ".join(failures) + ". You can retry without rescanning.")
+            except Exception as exc:
+                failures[batch_publish_error(exc)].append(f"{title} ({package})")
+        failed = sum(len(items) for items in failures.values())
+        if failed < len(selected):
+            st.success(f"{len(selected) - failed} of {len(selected)} selected assessments are available in Parent Search.")
+        for reason, items in failures.items():
+            st.error(f"{len(items)} assessments failed. {reason}")
+            with st.expander("Affected apps"):
+                for item in items:
+                    st.text(item)
+        if failed:
+            st.caption("After resolving the error, retry publishing from these scan results.")
 
 
 def main():
