@@ -98,6 +98,34 @@ RULES = {
               "keywords": ["watch ad to continue", "pay to skip", "watch video to play", "watch an ad to unlock", "watch video to continue"]},
 }
 
+# Coverage describes the behavior that can be inferred from decoded layouts.
+ASSESSMENT_METHOD = {
+    "DP-01": ("In-app testing", "Observe when ads interrupt play and how often they appear."),
+    "DP-02": ("XML indicator", "A rating request can be visible in XML. Repetition requires in-app testing."),
+    "DP-03": ("XML indicator", "Upgrade wording can be visible in XML. Repeated pressure requires in-app testing."),
+    "DP-04": ("XML indicator", "A declared small close control can be flagged. Runtime size and ad overlays require testing."),
+    "DP-05": ("Needs review", "Currency wording alone does not establish whether real prices are obscured."),
+    "DP-06": ("Needs review", "Support or deletion wording can suggest friction. Follow the deletion steps to assess it."),
+    "DP-07": ("Needs review", "Trial or renewal wording is visible when stored in XML. Review the offer and cancellation flow."),
+    "DP-08": ("Needs review", "Add-on wording can suggest a problem. Check the basket before and after selection."),
+    "DP-09": ("Needs review", "Emotional language needs the character and interaction context."),
+    "DP-10": ("Needs review", "Reward wording can be visible in XML. Frequency and timing require interaction."),
+    "DP-11": ("Needs review", "Recommendation wording can be visible in XML. Compare the displayed choices and emphasis."),
+    "DP-12": ("In-app testing", "Compare the actual ad with surrounding content and its disclosure."),
+    "DP-13": ("Needs review", "Invite and unlock wording can suggest pressure. Check whether an alternative is available."),
+    "DP-14": ("XML indicator", "XML can declare a selected privacy control. Actual tracking requires separate verification."),
+    "DP-15": ("Needs review", "Ad or payment prompts can be visible in XML. Check whether progression really requires them."),
+}
+
+
+def assessment_coverage():
+    return [
+        {"Pattern": rule["name"], "Assessment method": ASSESSMENT_METHOD[code][0],
+         "Evidence and limits": ASSESSMENT_METHOD[code][1]}
+        for code, rule in RULES.items()
+    ]
+
+
 # Plain-language explanations shown to parents
 PARENT_INFO = {
     "DP-01": "Full-screen or banner ads pop up and interrupt play. Children often tap them by accident, which can send them to other apps or websites.",
@@ -492,6 +520,8 @@ def scan_file(path, rel, app, category, strings, dimens, stats):
     screen = os.path.splitext(os.path.basename(rel))[0]
     stats["files"] += 1
 
+    fallback_previews = {}
+
     def add(code, details, tag, eid, idx, **extra):
         key = (code, idx)
         if key in seen:
@@ -502,12 +532,18 @@ def scan_file(path, rel, app, category, strings, dimens, stats):
         findings.append({"app": app, "category": category, "code": code, "name": rule["name"],
                          "severity": rule["severity"], "details": details,
                          "location": loc, "screen": screen,
-                         "tag": tag, "eid": eid, "extra": extra, "node_index": idx})
+                         "tag": tag, "eid": eid, "extra": extra, "node_index": idx,
+                         "preview": fallback_previews.get(idx)})
 
     try:
         for idx, (tag, attrs, fallback) in enumerate(iter_elements(data)):
             if fallback and idx == 0:
                 stats["fallback"] += 1
+            if fallback:
+                fallback_previews[idx] = {
+                    "tag": tag, "a": {k: resolve(v, strings, dimens) for k, v in attrs.items()},
+                    "target": True, "children": [], "component_only": True,
+                }
             eid = attrs.get("id", "").split("/")[-1]
             tl = tag.lower()
 
@@ -678,12 +714,22 @@ def layout_svg(p):
 def show_preview(finding):
     preview = finding.get("preview")
     if not preview:
-        st.caption("Layout preview unavailable for this match.")
-        return
+        extra = finding.get("extra") or {}
+        label = extra.get("snippet") or friendly_name(finding.get("eid", "")) or element_word(finding.get("tag"))
+        preview = {
+            "tag": finding.get("tag") or "View",
+            "a": {"text": label, **(extra.get("dims") or {})},
+            "target": True,
+            "children": [],
+            "component_only": True,
+        }
     svg, _ = layout_svg(preview)
     if svg:
         st.image(svg)
-        st.caption("Estimated layout from XML. The red outline marks the matched element.")
+        if preview.get("component_only"):
+            st.caption("Matched element illustration. Its placement and the surrounding layout are unavailable.")
+        else:
+            st.caption("Estimated layout from XML. The red outline marks the matched element.")
     else:
         st.caption("The matched element could not be positioned in the estimated layout.")
 
@@ -707,7 +753,7 @@ def scan_app(app, app_dir):
     for finding in findings:
         filename = finding["location"].split(" › ", 1)[0].lower()
         finding["sdk_component_hint"] = bool(re.search(r"(?:sdk_|pob_monitor|admob_|google_ads|facebook_ads)", filename))
-        finding["preview"] = component_preview(os.path.join(app_dir, finding["location"].split(" › ",1)[0]), finding, strings, dimens)
+        finding["preview"] = component_preview(os.path.join(app_dir, finding["location"].split(" › ",1)[0]), finding, strings, dimens) or finding.get("preview")
     findings.sort(key=lambda x: (SEV_RANK[x["severity"]], x["code"], x["location"]))
     return {"app": app, "category": category, "category_evidence": category_evidence, "findings": findings,
             "rating": rate_app(findings), "stats": dict(stats)}
@@ -984,6 +1030,9 @@ def display_results(results):
                    "Occurrences": counts[code], "Applications matched": len(apps[code])}
                   for code, rule in RULES.items()], hide_index=True, use_container_width=True)
     st.caption("Counts are heuristic matches, not independently validated dark patterns. Application categories may be inferred and require verification. CSV file counts are per application and repeat on each finding row; aggregate once per app in Power BI. XMLFilesScanned counts non-binary files passed to parsing, including fallback attempts; unreadable counts may overlap. SDK hints are not runtime verification.")
+    with st.expander("Assessment methods for all 15 patterns"):
+        st.dataframe(assessment_coverage(), hide_index=True, use_container_width=True)
+        st.caption("The research CSV retains all rule matches and the existing research scoring for comparability. Parent reports score XML indicators only.")
     st.download_button("Download research CSV", create_csv_bytes(results), CSV_NAME,
                        mime="text/csv", type="primary", use_container_width=True)
 
@@ -1005,8 +1054,12 @@ def parent_examples(findings):
     return sorted(examples.values(), key=lambda finding: not bool(finding.get("preview")))
 
 
-def parent_report(result):
-    label, accent, soft = RATING_STYLE[result["rating"]]
+def parent_report(result, key_prefix="parent"):
+    indicators = [f for f in result["findings"] if ASSESSMENT_METHOD[f["code"]][0] == "XML indicator"]
+    risk = rate_app(indicators)
+    _, accent, soft = RATING_STYLE[risk]
+    label = {"SAFE": "No XML indicators found", "MILD RISK": "Some XML indicators",
+             "UNSAFE": "Elevated XML risk"}[risk]
     groups = defaultdict(list)
     for f in result["findings"]:
         groups[f["code"]].append(f)
@@ -1014,22 +1067,23 @@ def parent_report(result):
       <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px">
       <h2 style="margin:0;font-size:23px">{esc(result['app'].removesuffix('_layout'))}</h2>
       <span style="background:{soft};color:{accent};border:1px solid {accent};border-radius:20px;padding:7px 14px;font-weight:700">{label}</span></div>
-      <p style="margin:12px 0 0">{esc(verdict_text(result))}</p>
-      <p style="margin:8px 0 0;color:#536579;font-size:14px">{len(groups)} potential pattern types · {sum(len(parent_examples(items)) for items in groups.values())} distinct examples</p></div>''', unsafe_allow_html=True)
-    st.markdown('''<div class="parent-note" style="background:#fff8e1;border-left:5px solid #e9a323"><b>💡 What are dark patterns?</b> Design features that may pressure children to spend money, share information, watch ads or stay longer than intended.</div>
-    <div class="parent-card"><b>📖 How to understand your result</b><ul style="margin:8px 0 0;padding-left:22px"><li><b style="color:#b91c1c">UNSAFE:</b> at least one high-severity indicator or three distinct pattern types.</li><li><b style="color:#986000">MILD RISK:</b> one or two pattern types, none high severity.</li><li><b style="color:#166534">SAFE:</b> no predefined indicators found in the checked XML; not a guarantee of safety.</li></ul></div>''', unsafe_allow_html=True)
+      <p style="margin:12px 0 0">{len({f["code"] for f in indicators})} XML indicator types · {sum(ASSESSMENT_METHOD[code][0] != "XML indicator" for code in groups)} clue types to review</p></div>''', unsafe_allow_html=True)
     if groups:
-        st.subheader("🔎 What we found")
-    for code in sorted(groups, key=lambda c: (SEV_RANK[RULES[c]["severity"]], c)):
-        rule, items = RULES[code], groups[code]
-        examples = parent_examples(items)
+        st.subheader("What the scanner found")
+    ordered = sorted(groups, key=lambda code: (
+        ASSESSMENT_METHOD[code][0] != "XML indicator", SEV_RANK[RULES[code]["severity"]], code,
+    ))
+    for position, code in enumerate(ordered):
+        examples = parent_examples(groups[code])
         count = len(examples)
-        with st.expander(f"{rule['name']} · {rule['severity']} severity · {count} {'example' if count == 1 else 'examples'}"):
-            st.write(PARENT_INFO[code])
+        method, note = ASSESSMENT_METHOD[code]
+        status = method if method == "XML indicator" else "Needs review"
+        with st.expander(f"{RULES[code]['name']} · {status}", expanded=position == 0):
+            st.caption(note)
             index = 0
             if count > 1:
                 index = st.selectbox(
-                    "Example", range(count), key=f"parent_example_{code}",
+                    "See more examples", range(count), key=f"{key_prefix}_example_{code}",
                     format_func=lambda i: f"{i + 1}. {friendly_name(examples[i].get('screen', '')).capitalize() or 'Unnamed layout'}",
                 )
             finding = examples[index]
@@ -1041,6 +1095,9 @@ def parent_report(result):
             if finding.get("sdk_component_hint"):
                 st.caption("This element may come from a reusable app or advertising component.")
     st.markdown('''<div class="parent-note" style="background:#e3f2fd;border-left:5px solid #3684b8"><b style="color:#175a86">💡 What you can do</b><ul style="margin:8px 0 0;padding-left:22px"><li>Require a password or fingerprint for purchases.</li><li>Review advertising and privacy settings and check subscriptions regularly.</li><li>Try the app with your child and discuss prompts that pressure them to click, pay or keep playing.</li></ul></div>''', unsafe_allow_html=True)
+    with st.expander("What this scan covers"):
+        st.caption("The scan checks decoded Android layouts. Delayed controls, repeated interruptions and other live behavior require using the app.")
+        st.dataframe(assessment_coverage(), hide_index=True, use_container_width=True)
     stats = result["stats"]
     if any(stats.get(k) for k in ("fallback", "binary", "unreadable")):
         st.warning("Some layout files could not be read normally. The check may be incomplete.")
@@ -1097,10 +1154,11 @@ def saved_assessments():
         if not matches:
             st.info("No saved assessment found. You can scan the app below.")
             return
-        selected = st.selectbox("Available assessments (newest first)", range(len(matches)), format_func=lambda i: f"{matches[i]['name']} · {matches[i]['package']} · version {matches[i]['version']} · {matches[i]['scanned_at']:%Y-%m-%d} · {matches[i]['rating']}")
+        selected = st.selectbox("Available assessments (newest first)", range(len(matches)), format_func=lambda i: f"{matches[i]['name']} · {matches[i]['package']} · version {matches[i]['version']} · {matches[i]['scanned_at']:%Y-%m-%d}")
         scan = matches[selected]
         st.caption(f"Scanner version: {scan['scanner_version']} · Saved assessment")
-        parent_report(database.load_result(db, scan))
+        parent_report(database.load_result(db, scan), key_prefix=f"saved_{scan['_id']}")
+        parent_observations(db, scan)
     except Exception:
         st.warning("Saved assessments are currently unavailable. You can still scan an app below.")
 
@@ -1250,6 +1308,131 @@ def publish_batch(results):
             st.caption("After resolving the error, retry publishing from these scan results.")
 
 
+OBSERVATION_RATINGS = ["Skip rating", 1, 2, 3, 4, 5]
+
+
+def parent_observations(db, scan):
+    import database
+
+    st.subheader("Parent observations")
+    st.caption(f"Reported experiences with app version {scan['version']}. The scanner result is based on XML.")
+    for item in database.list_observations(db, scan):
+        if item.get("rating") is not None:
+            st.caption(f"Parent experience rating · {item['rating']} / 5")
+        if item.get("comment"):
+            st.text(item["comment"])
+    with st.form(f"parent_observation_{scan['_id']}", clear_on_submit=True):
+        comment = st.text_area("What did you notice while using the app?", max_chars=1000)
+        rating = st.selectbox("Parent experience rating (optional)", OBSERVATION_RATINGS)
+        if st.form_submit_button("Submit observation for review"):
+            try:
+                database.submit_observation(db, scan["_id"], comment, rating if isinstance(rating, int) else None)
+                st.success("Your observation was submitted for review.")
+            except ValueError as exc:
+                st.warning(str(exc))
+            except Exception as exc:
+                st.error(batch_publish_error(exc))
+
+
+def review_parent_observations(db):
+    import database
+
+    st.markdown("#### Parent observations awaiting review")
+    pending = {item["_id"]: item for item in database.list_observations(db)}
+    if not pending:
+        st.caption("No pending observations.")
+        return
+    key = st.selectbox("Observation", list(pending), format_func=lambda i: (
+        f"{pending[i]['name']} · {pending[i]['package']} · version {pending[i]['version']} "
+        f"· {i[:8]}"
+    ))
+    item = pending[key]
+    if item.get("rating") is not None:
+        st.caption(f"Parent experience rating · {item['rating']} / 5")
+    if item.get("comment"):
+        st.text(item["comment"])
+    approve, reject = st.columns(2)
+    if approve.button("Approve observation", key=f"approve_observation_{key}"):
+        if database.moderate_observation(db, key, True):
+            st.success("Observation published.")
+    if reject.button("Reject observation", key=f"reject_observation_{key}"):
+        if database.moderate_observation(db, key, False):
+            st.info("Observation rejected.")
+
+
+def request_publication(result):
+    import database
+
+    with st.container(border=True):
+        st.subheader("Help other parents")
+        st.caption("A researcher reviews the assessment before it appears in Parent Search.")
+        with st.form("parent_publication_request"):
+            title = st.text_input("App name", value=result["app"])
+            package = st.text_input("Android package ID")
+            version = st.text_input("APK version or version code")
+            comment = st.text_area("What did you notice while using the app? (optional)", max_chars=1000)
+            rating = st.selectbox("Parent experience rating (optional)", OBSERVATION_RATINGS)
+            consent = st.checkbox("I agree to share this assessment and my contribution for review and possible publication.")
+            submitted = st.form_submit_button("Request publication")
+        if not submitted:
+            return
+        if not consent:
+            st.warning("Please confirm that you agree to share this assessment.")
+            return
+        try:
+            db = database_connection()
+            scan_id = database.save_result(db, result, package, version, title, request=True)
+            if comment.strip() or isinstance(rating, int):
+                try:
+                    database.submit_observation(db, scan_id, comment, rating if isinstance(rating, int) else None)
+                except Exception as exc:
+                    st.warning("Assessment submitted. The observation could not be saved. Retry with the same app details.")
+                    st.error(batch_publish_error(exc))
+                    return
+            st.success("Publication request submitted for review.")
+        except Exception as exc:
+            st.error(batch_publish_error(exc))
+
+
+def review_publication_requests():
+    import database
+    import hmac
+
+    with st.expander("Review parent assessments and observations"):
+        try:
+            expected = str(st.secrets["RESEARCH_ADMIN_PASSWORD"])
+        except Exception:
+            st.caption("Research administrator access has not been configured.")
+            return
+        password = st.text_input("Research administrator password", type="password", key="review_parent_password")
+        if not expected or not hmac.compare_digest(password.encode(), expected.encode()):
+            return
+        try:
+            db = database_connection()
+            pending = database.pending_requests(db)
+            if not pending:
+                st.info("No pending publication requests.")
+                review_parent_observations(db)
+                return
+            choices = {scan["_id"]: scan for scan in pending}
+            chosen = st.selectbox(
+                "Pending assessment", list(choices),
+                format_func=lambda key: f"{choices[key]['name']} · {choices[key]['package']} · {choices[key]['version']}",
+            )
+            result = database.load_result(db, choices[chosen])
+            parent_report(result, key_prefix="review_parent")
+            if st.button("Approve and publish", key=f"approve_parent_{chosen}"):
+                if database.approve_request(db, chosen):
+                    st.success("Published to Parent Search.")
+                else:
+                    st.info("This request is no longer pending.")
+            review_parent_observations(db)
+        except ValueError as exc:
+            st.warning(str(exc))
+        except Exception as exc:
+            st.error(batch_publish_error(exc))
+
+
 def main():
     st.markdown(APP_CSS, unsafe_allow_html=True)
     st.markdown('<div class="hero"><h1>Children’s App Safety Audit</h1><p>Static Android XML screening · research prototype</p></div>', unsafe_allow_html=True)
@@ -1266,6 +1449,7 @@ def main():
         parent_guide()
     else:
         st.write("Upload decoded XML archives with separate folders for each application. Preserve layout and values resources; raw APKs are not supported.")
+        review_publication_requests()
     uploads = st.file_uploader("Upload decoded XML ZIP" if parent else "Upload decoded XML ZIPs", type=["zip"], accept_multiple_files=not parent, key=upload_key, on_change=clear_result)
     if st.button("Scan application" if parent else "Scan dataset", disabled=not uploads, type="primary"):
         results, messages = audit_uploaded_files([uploads] if parent else uploads, st.progress(0))
@@ -1282,7 +1466,9 @@ def main():
         elif messages and not results:
             for msg in messages: st.warning(msg)
         if results:
-            if parent: parent_report(results[0])
+            if parent:
+                parent_report(results[0], key_prefix="new_parent_scan")
+                request_publication(results[0])
             else:
                 display_results(results)
                 publish_assessment(results)
