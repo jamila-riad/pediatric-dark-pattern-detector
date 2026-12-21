@@ -646,92 +646,122 @@ def component_preview(path, finding, strings, dimens):
         return None
 
 
-def layout_svg(p):
-    def dp(v):
-        m = re.fullmatch(r'(\d+(?:\.\d+)?)(?:dp|dip|sp)', str(v))
-        return min(1000,float(m.group(1))) if m else None
-    def color(v, default):
-        return v if re.fullmatch(r'#[0-9a-fA-F]{6}',v or '') else default
-    a=p['a']; W=dp(a.get('layout_width')) or 360
-    H=dp(a.get('layout_height')) or 180
-    # A wrap-content custom container has unknown runtime height. Use an illustrative viewport.
-    unknown = dp(a.get('layout_width')) is None or dp(a.get('layout_height')) is None
-    parts=[]; notes=[]; found=[]
-    def rect(x,y,w,h,fill,stroke='#b0bac5',extra=''):
-        parts.append(f'<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="2" fill="{fill}" stroke="{stroke}" {extra}/>')
-    def draw(n,x,y,w,h,depth=0):
-        a=n['a']; tag=n['tag']; children=n['children']
-        if a.get('visibility') in ('gone','invisible'):
-            if n['target']: notes.append('Matched control is declared hidden; shown separately.')
-            return
-        bg=color(a.get('background'), '#f4f6f8' if children else '#e1e5ea')
-        if tag=='ImageButton': bg=color(a.get('background'),'#ffffff')
-        rect(x,y,w,h,bg)
-        txt=next((a[k] for k in TEXT_ATTRS if a.get(k) and not a[k].startswith(('@', '?'))), '')
-        if tag in ('CheckBox', 'Switch', 'RadioButton') and a.get('checked') in ('true', 'false'):
-            if not txt:
-                txt = 'On' if a['checked'] == 'true' else 'Off'
-            elif a['checked'] == 'true':
-                txt = '✓ ' + txt
-        if not txt and tag=='ImageButton' and n['target']:
-            txt='×'; notes.append('Close glyph is illustrative; no image source is declared in this node.')
-        if txt:
-            size=min(dp(a.get('textSize')) or 14,max(5,h*.75))
-            parts.append(f'<text x="{x+w/2}" y="{y+h/2}" dominant-baseline="central" text-anchor="middle" font-family="sans-serif" font-size="{size}" fill="{color(a.get("textColor"),"#243344")}">{esc(txt[:45])}</text>')
-        boxes={}; cursor=0
-        for c in children:
-            b=c['a'];
-            if b.get('visibility') in ('gone','invisible'):
-                if c['target']: notes.append('Matched control is declared hidden.')
-                continue
-            cw=dp(b.get('layout_width')); ch=dp(b.get('layout_height'))
-            if cw is None: cw=w if b.get('layout_width')=='match_parent' else min(w,100); notes.append('Some dimensions are estimated.')
-            if ch is None: ch=h if b.get('layout_height')=='match_parent' else min(h,36); notes.append('Some dimensions are estimated.')
-            g=b.get('layout_gravity',''); mx=dp(b.get('layout_marginEnd')) or dp(b.get('layout_marginRight')) or 0; my=dp(b.get('layout_marginTop')) or 0
-            cx=x+(dp(b.get('layout_marginStart')) or 0); cy=y+my
-            if 'end' in g or 'right' in g or b.get('layout_alignParentEnd')=='true': cx=x+w-cw-mx
-            if 'center' in g: cx=x+(w-cw)/2; cy=y+(h-ch)/2
-            ref=b.get('layout_alignEnd','').split('/')[-1]
-            if ref in boxes: cx=boxes[ref][0]+boxes[ref][2]-cw
-            if tag=='LinearLayout':
-                if a.get('orientation')=='vertical': cy=y+cursor+my; cursor+=ch+my
-                else: cx=x+cursor; cursor+=cw
-            boxes[b.get('id','').split('/')[-1]]=(cx,cy,cw,ch)
-            draw(c,cx,cy,cw,ch,depth+1)
-        if n['target']: found.append((x,y,w,h))
-    draw(p,0,0,W,H)
-    if not found: return None, 'Matched element is hidden or cannot be positioned reliably.'
-    for x,y,w,h in found:
-        rect(x-1,y-1,w+2,h+2,'none','#dc2626','stroke-width="2"')
-    # Maintain declared size ratios. Magnify small components, not individual controls.
-    svg=f'<svg xmlns="http://www.w3.org/2000/svg" width="{min(540,max(285,W))}" height="{min(800,max(285,W))*(H+12)/(W+12)}" viewBox="-6 -6 {W+12} {H+12}">'+''.join(parts)+'</svg>'
-    note='Approximate XML layout, not a screenshot. Theme, drawable assets, runtime positions and touch areas are unverified.'
-    if unknown: note+=' Container size is illustrative because its runtime dimensions are unknown.'
-    if notes: note+=' '+' '.join(dict.fromkeys(notes))
-    return svg,note
+def layout_svg(preview):
+    """Render the stored component hierarchy using bounded, readable boxes."""
+    import textwrap
+
+    width = 380
+    padding = 12
+    parts = []
+    found = False
+    schematic = False
+
+    def dimension(value):
+        match = re.fullmatch(r'(\d+(?:\.\d+)?)(?:dp|dip)', value or '')
+        return min(1000, float(match[1])) if match else None
+
+    def color(value, default):
+        return value if re.fullmatch(r'#[0-9a-fA-F]{6}', value or '') else default
+
+    def label(node, attrs):
+        value = next((attrs[k] for k in TEXT_ATTRS if attrs.get(k)
+                      and not attrs[k].startswith(('@', '?'))), '')
+        if node['tag'].rsplit('.', 1)[-1] in ('CheckBox', 'Switch', 'RadioButton'):
+            state = attrs.get('checked')
+            if state in ('true', 'false'):
+                return f"{value} · {'On' if state == 'true' else 'Off'}" if value else (
+                    'On' if state == 'true' else 'Off'
+                )
+        return value
+
+    def visible_match(node):
+        return node.get('target') or any(visible_match(child) for child in node.get('children', []))
+
+    def draw(node, x, y, available):
+        nonlocal found, schematic
+        attrs = node['a']
+        target = node['target']
+        hidden = attrs.get('visibility') in ('gone', 'invisible')
+        if hidden and not visible_match(node):
+            return y
+        if hidden:
+            schematic = True
+        children = node['children']
+        text = label(node, attrs)
+        if hidden:
+            text = f"{text or element_word(node['tag'])} (hidden in XML)"
+        declared_w = dimension(attrs.get('layout_width'))
+        declared_h = dimension(attrs.get('layout_height'))
+        compact = not children and declared_w is not None and declared_h is not None and (
+            declared_w < 44 or declared_h < 28
+        )
+        box_width = min(available, max(1, declared_w)) if compact else available
+        font_size = 14
+        line_height = 20
+        lines = textwrap.wrap(' '.join(text.split()), width=max(1, int((available - 20) / 14)))
+        if not lines and not children and not compact:
+            lines = [element_word(node['tag']).capitalize()]
+        text_height = len(lines) * line_height
+        box_height = max(1, declared_h) if compact else max(34, text_height + 14)
+        background = color(attrs.get('background'), '#f1f5f9' if children else '#e8edf3')
+        outline = '#dc2626' if target else '#94a3b8'
+        box_index = len(parts)
+        parts.append('')
+        line_y = y + box_height + 17 if compact else y + 19
+        for index, line in enumerate(lines):
+            text_color = '#172b40'
+            parts.append(f'<text x="{x+9}" y="{line_y + index*line_height}" '
+                         f'font-family="sans-serif" font-size="{font_size}" fill="{text_color}">{esc(line)}</text>')
+        bottom = y + box_height + (text_height + 5 if compact and lines else 0)
+        if children:
+            if short_tag(node['tag']) != 'LinearLayout' or attrs.get('orientation') != 'vertical':
+                schematic = True
+            cursor = y + (box_height if lines else 12)
+            for child in children:
+                next_y = draw(child, x + padding, cursor, available - 2 * padding)
+                if next_y > cursor:
+                    cursor = next_y + 8
+            bottom = max(bottom, cursor + 4)
+            box_height = bottom - y
+        parts[box_index] = (
+            f'<rect x="{x}" y="{y}" width="{box_width}" height="{box_height}" rx="{1 if compact else 5}" '
+            f'fill="{background}" stroke="{outline}" stroke-width="{2 if target else 1}"/>'
+        )
+        if target:
+            found = True
+        return bottom
+
+    if not visible_match(preview):
+        return None, ''
+    height = draw(preview, padding, padding, width - 2 * padding) + padding
+    if not found:
+        return None, ''
+    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
+           f'viewBox="0 0 {width} {height}">' + ''.join(parts) + '</svg>')
+    if preview.get('component_only'):
+        note = 'Matched element illustration. The red outline marks the element.'
+    elif schematic:
+        note = 'Simplified layout from XML. Items are arranged for readability, with the match outlined in red.'
+    else:
+        note = 'Estimated layout from XML. The red outline marks the matched element.'
+    return svg, note
 
 
 def show_preview(finding):
     preview = finding.get("preview")
-    if not preview:
+    svg, note = layout_svg(preview) if preview else (None, "")
+    if not svg:
         extra = finding.get("extra") or {}
         label = extra.get("snippet") or friendly_name(finding.get("eid", "")) or element_word(finding.get("tag"))
-        preview = {
+        svg, note = layout_svg({
             "tag": finding.get("tag") or "View",
             "a": {"text": label, **(extra.get("dims") or {})},
             "target": True,
             "children": [],
             "component_only": True,
-        }
-    svg, _ = layout_svg(preview)
-    if svg:
-        st.image(svg)
-        if preview.get("component_only"):
-            st.caption("Matched element illustration. Its placement and the surrounding layout are unavailable.")
-        else:
-            st.caption("Estimated layout from XML. The red outline marks the matched element.")
-    else:
-        st.caption("The matched element could not be positioned in the estimated layout.")
+        })
+    st.image(svg)
+    st.caption(note)
 
 
 def scan_app(app, app_dir):
@@ -965,6 +995,40 @@ def create_html_bytes(results):
     return doc.encode("utf-8")
 
 
+def read_app_identity(app_dir):
+    """Read identity from a decoded manifest beside the app resources."""
+    identities = set()
+    for directory in (app_dir, os.path.join(app_dir, "resources")):
+        manifest = os.path.join(directory, "AndroidManifest.xml")
+        if not os.path.isfile(manifest):
+            continue
+        try:
+            root = ET.parse(manifest).getroot()
+        except Exception:
+            continue
+        if root.tag != "manifest":
+            continue
+        package = root.get("package", "").strip()
+        if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_]*(?:\.[a-zA-Z][a-zA-Z0-9_]*)+", package):
+            continue
+        code = root.get(f"{{{ANDROID_NS}}}versionCode", "").strip()
+        name = root.get(f"{{{ANDROID_NS}}}versionName", "").strip()
+        major = root.get(f"{{{ANDROID_NS}}}versionCodeMajor", "").strip()
+        if re.fullmatch(r"[0-9]{1,10}", code) and int(code) <= 0xffffffff:
+            if re.fullmatch(r"[0-9]{1,10}", major) and int(major) <= 0xffffffff:
+                code = str((int(major) << 32) | int(code))
+            else:
+                code = str(int(code))
+        else:
+            code = ""
+        version = code or (name if len(name) <= 100 and not name.startswith(("@", "?")) else "")
+        identities.add((package, version))
+    if len(identities) != 1:
+        return {}
+    package, version = identities.pop()
+    return {"package": package, "version": version}
+
+
 def audit_uploaded_files(uploaded_files, progress=None):
     results, messages, used_names = [], [], set()
     with tempfile.TemporaryDirectory(prefix="pediatric_streamlit_") as work:
@@ -999,6 +1063,8 @@ def audit_uploaded_files(uploaded_files, progress=None):
                         unique, suffix = f"{app_name} ({suffix})", suffix + 1
                     used_names.add(unique)
                     result["app"] = unique
+                    result["app_identity"] = read_app_identity(app_dir)
+                    result["upload_identity"] = hashlib.sha256(raw).hexdigest() + ":" + app_name
                     for finding in result["findings"]:
                         finding["app"] = unique
                     results.append(result)
@@ -1058,8 +1124,7 @@ def parent_report(result, key_prefix="parent"):
     indicators = [f for f in result["findings"] if ASSESSMENT_METHOD[f["code"]][0] == "XML indicator"]
     risk = rate_app(indicators)
     _, accent, soft = RATING_STYLE[risk]
-    label = {"SAFE": "No XML indicators found", "MILD RISK": "Some XML indicators",
-             "UNSAFE": "Elevated XML risk"}[risk]
+    label = {"SAFE": "Safe", "MILD RISK": "Moderate risk", "UNSAFE": "Unsafe"}[risk]
     groups = defaultdict(list)
     for f in result["findings"]:
         groups[f["code"]].append(f)
@@ -1068,6 +1133,17 @@ def parent_report(result, key_prefix="parent"):
       <h2 style="margin:0;font-size:23px">{esc(result['app'].removesuffix('_layout'))}</h2>
       <span style="background:{soft};color:{accent};border:1px solid {accent};border-radius:20px;padding:7px 14px;font-weight:700">{label}</span></div>
       <p style="margin:12px 0 0">{len({f["code"] for f in indicators})} XML indicator types · {sum(ASSESSMENT_METHOD[code][0] != "XML indicator" for code in groups)} clue types to review</p></div>''', unsafe_allow_html=True)
+    st.markdown(
+        "💡 **What is a dark pattern?** A design choice that can pressure or steer a child into "
+        "doing something they might otherwise avoid, such as making a purchase or sharing information."
+    )
+    st.markdown(
+        "**How to read the risk colors**  \n"
+        "🟢 **Safe** — No scored indicators were found in the layouts checked.  \n"
+        "🟡 **Moderate risk** — One or two distinct scored indicators, with no high-severity indicator.  \n"
+        "🔴 **Unsafe** — At least one high-severity indicator or three distinct scored indicators.  \n"
+        "The colors summarize this scan. A child’s experience can vary when using the app."
+    )
     if groups:
         st.subheader("What the scanner found")
     ordered = sorted(groups, key=lambda code: (
@@ -1076,10 +1152,13 @@ def parent_report(result, key_prefix="parent"):
     for position, code in enumerate(ordered):
         examples = parent_examples(groups[code])
         count = len(examples)
-        method, note = ASSESSMENT_METHOD[code]
-        status = method if method == "XML indicator" else "Needs review"
-        with st.expander(f"{RULES[code]['name']} · {status}", expanded=position == 0):
-            st.caption(note)
+        rule = RULES[code]
+        with st.expander(rule["name"], expanded=position == 0):
+            st.markdown(badge(rule["severity"]), unsafe_allow_html=True)
+            st.markdown("**What this pattern means**")
+            st.write(PARENT_INFO[code])
+            if ASSESSMENT_METHOD[code][0] != "XML indicator":
+                st.caption("Needs review · The scan found a possible clue.")
             index = 0
             if count > 1:
                 index = st.selectbox(
@@ -1097,7 +1176,13 @@ def parent_report(result, key_prefix="parent"):
     st.markdown('''<div class="parent-note" style="background:#e3f2fd;border-left:5px solid #3684b8"><b style="color:#175a86">💡 What you can do</b><ul style="margin:8px 0 0;padding-left:22px"><li>Require a password or fingerprint for purchases.</li><li>Review advertising and privacy settings and check subscriptions regularly.</li><li>Try the app with your child and discuss prompts that pressure them to click, pay or keep playing.</li></ul></div>''', unsafe_allow_html=True)
     with st.expander("What this scan covers"):
         st.caption("The scan checks decoded Android layouts. Delayed controls, repeated interruptions and other live behavior require using the app.")
-        st.dataframe(assessment_coverage(), hide_index=True, use_container_width=True)
+        st.caption("The risk color uses XML indicators only. Clues that need review and behaviors requiring in-app testing are outside that score.")
+        coverage = [
+            {"Pattern": row["Pattern"], "What it means": PARENT_INFO[code],
+             "Assessment method": row["Assessment method"], "Evidence and limits": row["Evidence and limits"]}
+            for code, row in zip(RULES, assessment_coverage())
+        ]
+        st.dataframe(coverage, hide_index=True, use_container_width=True)
     stats = result["stats"]
     if any(stats.get(k) for k in ("fallback", "binary", "unreadable")):
         st.warning("Some layout files could not be read normally. The check may be incomplete.")
@@ -1128,7 +1213,7 @@ Open the folder you just saved. Look for **resources**, then **res**. The folder
 
 **5. Make a ZIP file**
 
-Right-click the res folder and choose **Compress to ZIP file** (or **Send to → Compressed folder** on Windows). Rename the ZIP after the app. Include only one app, not personal files.
+In JADX's exported **resources** folder, select both **res** and **AndroidManifest.xml**. Right-click your selection and choose **Compress to ZIP file** (or **Send to → Compressed folder** on Windows). Name the ZIP after the app. The manifest lets the publication form fill in the package ID and version. A ZIP containing just **res** still works for scanning.
 
 **6. Check the app**
 
@@ -1363,13 +1448,19 @@ def review_parent_observations(db):
 def request_publication(result):
     import database
 
+    identity = result.get("app_identity", {})
+    form_key = f"parent_publication_{result.get('upload_identity', result['app'])}"
     with st.container(border=True):
         st.subheader("Help other parents")
         st.caption("A researcher reviews the assessment before it appears in Parent Search.")
-        with st.form("parent_publication_request"):
-            title = st.text_input("App name", value=result["app"])
-            package = st.text_input("Android package ID")
-            version = st.text_input("APK version or version code")
+        if identity.get("package") and identity.get("version"):
+            st.caption("Package ID and version were read from the uploaded manifest. Check them before submitting.")
+        else:
+            st.caption("To fill in missing details automatically, upload a ZIP with the decoded AndroidManifest.xml alongside res. You can also enter them here.")
+        with st.form(form_key):
+            title = st.text_input("App name", value=result["app"], key=f"{form_key}_title")
+            package = st.text_input("Android package ID", value=identity.get("package", ""), key=f"{form_key}_package")
+            version = st.text_input("APK version or version code", value=identity.get("version", ""), key=f"{form_key}_version")
             comment = st.text_area("What did you notice while using the app? (optional)", max_chars=1000)
             rating = st.selectbox("Parent experience rating (optional)", OBSERVATION_RATINGS)
             consent = st.checkbox("I agree to share this assessment and my contribution for review and possible publication.")
