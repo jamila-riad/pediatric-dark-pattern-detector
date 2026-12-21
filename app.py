@@ -1393,23 +1393,98 @@ def publish_batch(results):
             st.caption("After resolving the error, retry publishing from these scan results.")
 
 
-OBSERVATION_RATINGS = ["Skip rating", 1, 2, 3, 4, 5]
+PARENT_REVIEW_CSS = """
+<style>
+.parent-review-card {
+    display:flex; align-items:flex-start; justify-content:space-between;
+    gap:12px 20px; flex-wrap:wrap; padding:14px 16px; margin-bottom:8px;
+    border:1px solid #dbe6ef; border-radius:12px; background:#fff;
+}
+.parent-review-body { flex:1 1 15rem; min-width:0; color:#23364a; }
+.parent-review-body strong { color:#155470; }
+.parent-review-body p { margin:5px 0 0; white-space:pre-wrap; overflow-wrap:anywhere; }
+.parent-review-rating {
+    display:flex; align-items:center; gap:8px; white-space:nowrap;
+    padding:4px 9px; border-radius:9px; background:#fff6d8; color:#634600;
+}
+.parent-review-rating .stars { color:#986300; letter-spacing:1px; font-size:18px; }
+[class*="st-key-parent_star_rating_"] [role="radiogroup"] { gap:5px; flex-wrap:wrap; }
+[class*="st-key-parent_star_rating_"] [role="radiogroup"] > label {
+    position:relative; margin:0; padding:0 10px; min-height:44px;
+    border:1px solid #cfdae6; border-radius:8px; background:#fff;
+}
+[class*="st-key-parent_star_rating_"] [role="radiogroup"] > label > div:first-child:not(:last-child) {
+    position:absolute; opacity:0;
+}
+[class*="st-key-parent_star_rating_"] [role="radiogroup"] > label:not(:last-of-type) p {
+    font-size:0; line-height:1;
+}
+[class*="st-key-parent_star_rating_"] [role="radiogroup"] > label:not(:last-of-type) p::before {
+    content:'☆'; color:#52677d; font-size:26px;
+}
+[class*="st-key-parent_star_rating_"] [role="radiogroup"] > label:not(:last-of-type):has(input:checked),
+[class*="st-key-parent_star_rating_"] [role="radiogroup"] > label:has(~ label:not(:last-of-type) input:checked) {
+    background:#fff6d8; border-color:#e3b24d;
+}
+[class*="st-key-parent_star_rating_"] [role="radiogroup"] > label:not(:last-of-type):has(input:checked) p::before,
+[class*="st-key-parent_star_rating_"] [role="radiogroup"] > label:has(~ label:not(:last-of-type) input:checked) p::before {
+    content:'★'; color:#b37800;
+}
+[class*="st-key-parent_star_rating_"] [role="radiogroup"] > label:hover { border-color:#b37800; }
+[class*="st-key-parent_star_rating_"] [role="radiogroup"] > label:has(input:focus-visible) {
+    outline:2px solid #176b87; outline-offset:2px;
+}
+</style>
+"""
+
+
+def parent_star_rating(key):
+    st.markdown(PARENT_REVIEW_CSS, unsafe_allow_html=True)
+    with st.container(key=f"parent_star_rating_{key}"):
+        return st.radio(
+            "Parent experience rating (optional)", (1, 2, 3, 4, 5, None),
+            index=5, horizontal=True, key=f"{key}_rating",
+            format_func=lambda value: ("No rating" if value is None else
+                                       f"{value} {'star' if value == 1 else 'stars'}"),
+        )
+
+
+def parent_observation_card(item):
+    rating = item.get("rating")
+    rating_html = ""
+    if type(rating) is int and 1 <= rating <= 5:
+        stars = "★" * rating + "☆" * (5 - rating)
+        rating_html = (
+            f'<div class="parent-review-rating"><span class="stars" aria-hidden="true">{stars}</span>'
+            f'<strong aria-label="Parent rating {rating} out of 5">{rating}/5</strong></div>'
+        )
+    comment = item.get("comment")
+    heading = "Parent comment" if comment else "Parent rating"
+    comment_html = f"<p>{esc(comment)}</p>" if comment else ""
+    st.markdown(
+        '<div class="parent-review-card"><div class="parent-review-body">'
+        f'<strong>{heading}</strong>{comment_html}</div>{rating_html}</div>',
+        unsafe_allow_html=True,
+    )
 
 
 def parent_observations(db, scan):
     import database
 
     st.subheader("Parent observations")
-    st.caption(f"Reported experiences with app version {scan['version']}. The scanner result is based on XML.")
-    for item in database.list_observations(db, scan):
-        if item.get("rating") is not None:
-            st.caption(f"Parent experience rating · {item['rating']} / 5")
-        if item.get("comment"):
-            st.text(item["comment"])
+    st.caption(f"Experiences shared by parents using app version {scan['version']}.")
+    st.markdown(PARENT_REVIEW_CSS, unsafe_allow_html=True)
+    observations = database.list_observations(db, scan)
+    if observations:
+        for item in observations:
+            parent_observation_card(item)
+    else:
+        st.info("No parent reviews have been published for this version yet.")
     with st.form(f"parent_observation_{scan['_id']}", clear_on_submit=True):
+        st.markdown("#### Share your experience")
         comment = st.text_area("What did you notice while using the app?", max_chars=1000)
-        rating = st.selectbox("Parent experience rating (optional)", OBSERVATION_RATINGS)
-        if st.form_submit_button("Submit observation for review"):
+        rating = parent_star_rating(f"observation_{scan['_id']}")
+        if st.form_submit_button("Submit observation for review", type="primary"):
             try:
                 database.submit_observation(db, scan["_id"], comment, rating if isinstance(rating, int) else None)
                 st.success("Your observation was submitted for review.")
@@ -1462,9 +1537,9 @@ def request_publication(result):
             package = st.text_input("Android package ID", value=identity.get("package", ""), key=f"{form_key}_package")
             version = st.text_input("APK version or version code", value=identity.get("version", ""), key=f"{form_key}_version")
             comment = st.text_area("What did you notice while using the app? (optional)", max_chars=1000)
-            rating = st.selectbox("Parent experience rating (optional)", OBSERVATION_RATINGS)
+            rating = parent_star_rating(form_key)
             consent = st.checkbox("I agree to share this assessment and my contribution for review and possible publication.")
-            submitted = st.form_submit_button("Request publication")
+            submitted = st.form_submit_button("Request publication", type="primary")
         if not submitted:
             return
         if not consent:
